@@ -619,7 +619,7 @@ def _webui_tasks_snapshot() -> dict:
         }
 
 
-@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.4", "")
+@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.5", "")
 class JMBot(Star):
     """JMBot 插件"""
 
@@ -727,7 +727,7 @@ class JMBot(Star):
         else:
             logger.warning("JMBot 下载产物自动清理已关闭（配置页可重新开启），文件将长期保留")
 
-        logger.info("JMBot v2.5.4 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
+        logger.info("JMBot v2.5.5 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
         logger.info(f"JMBot 插件超管: {self.super_user or '(未配置)'}")
         logger.info(f"JMBot 下载目录: {self.download_root}")
 
@@ -2265,12 +2265,40 @@ class JMBot(Star):
 
                 result = await asyncio.to_thread(_download_raw)
                 image_paths = list(result.manifest.image_filepath_list)
+
+                if not image_paths:
+                    # 移动端 API 偶发返回空图片列表（接口 500 / 该本子受限等），
+                    # 此时一张图都不会下载。改用网页端客户端再下一次。
+                    logger.warning(
+                        f"本子 {album_id} 移动端接口未返回图片列表，"
+                        "改用网页端客户端重试"
+                    )
+                    try:
+                        result = await asyncio.to_thread(
+                            self._download_album_via_html, album_id
+                        )
+                        image_paths = list(result.manifest.image_filepath_list)
+                    except Exception as e:  # noqa: BLE001 - 回退失败按原错误处理
+                        logger.warning(f"本子 {album_id} 网页端下载失败: {e}")
             finally:
                 self.jm_option.plugins.src_dict["after_album"] = original_after_album
 
             if not image_paths:
-                raise FileNotFoundError(f"下载完成但未找到图片文件: {album_id}")
+                raise FileNotFoundError(
+                    f"未获取到任何图片（接口返回空图片列表，请稍后重试）: {album_id}"
+                )
             return image_paths
+
+    def _download_album_via_html(self, album_id: str):
+        """用网页端客户端下载专辑（移动端 API 返回空图片列表时的回退）。"""
+
+        class _HtmlClientDownloader(jmcomic.JmDownloader):
+            def create_client(self):
+                return self.option.new_jm_client(impl="html")
+
+        return jmcomic.download_album(
+            album_id, self.jm_option, downloader=_HtmlClientDownloader
+        )
 
     async def _fetch_pdf_tracked(
         self,
