@@ -619,7 +619,7 @@ def _webui_tasks_snapshot() -> dict:
         }
 
 
-@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.5", "")
+@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.6", "")
 class JMBot(Star):
     """JMBot 插件"""
 
@@ -652,6 +652,7 @@ class JMBot(Star):
         self.jm_username: str = ""
         self.jm_password: str = ""
         self.jm_user_id: str = ""  # 移动端 API 签到所需的用户 uid（登录响应中获取）
+        self._jm_login_ts: float = 0.0  # 上次登录成功的本地时间戳，用于判断登录态是否过期
         self.jm_logged_in: bool = False
         self.jm_cred_source: str = "无"  # 无 / 本地保存 / WebUI 配置
         self._background_tasks: set = set()
@@ -727,7 +728,7 @@ class JMBot(Star):
         else:
             logger.warning("JMBot 下载产物自动清理已关闭（配置页可重新开启），文件将长期保留")
 
-        logger.info("JMBot v2.5.5 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
+        logger.info("JMBot v2.5.6 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
         logger.info(f"JMBot 插件超管: {self.super_user or '(未配置)'}")
         logger.info(f"JMBot 下载目录: {self.download_root}")
 
@@ -912,6 +913,7 @@ class JMBot(Star):
         # 记录 uid 供每日签到（移动端 /daily_chk）使用
         res_data = getattr(login_resp, "res_data", None)
         self.jm_user_id = str((res_data or {}).get("uid", "") or "")
+        self._jm_login_ts = time.time()
 
     async def _jm_login(self) -> tuple[bool, str]:
         """执行 JM 登录，返回 (是否成功, 提示消息)。"""
@@ -1094,7 +1096,10 @@ class JMBot(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - 签到失败不影响任何主流程
-                logger.warning(f"JM 每日签到失败（当天后续 JM 调用会自动重试）: {e}")
+                logger.warning(
+                    f"JM 每日签到失败（当天后续 JM 调用会自动重试）: {e}",
+                    exc_info=True,
+                )
                 self._record_checkin_result("fail", str(e), None)
                 return
             # 只有成功或确认「今日已签」才记录日期
@@ -2018,6 +2023,10 @@ class JMBot(Star):
             return ALBUM_NOT_FOUND_TEXT.format(album=album_id)
         if isinstance(e, FileNotFoundError) and "未找到生成的 PDF" in str(e):
             return ALBUM_NOT_FOUND_TEXT.format(album=album_id)
+        if isinstance(e, FileNotFoundError) and (
+            "未获取到任何图片" in str(e) or "该本子当前无法访问" in str(e)
+        ):
+            return str(e)
         return f"下载/发送失败：{e}"
 
     @staticmethod
@@ -2255,6 +2264,7 @@ class JMBot(Star):
                 "after_album", []
             )
             image_paths: list[str] = []
+            html_missing = False
             try:
                 # 所有模式统一禁用 img2pdf：下载阶段只产生原图，
                 # PDF 合并交给后处理（_make_pdf / _super_res_and_pdf）在锁外做
@@ -2268,22 +2278,50 @@ class JMBot(Star):
 
                 if not image_paths:
                     # 移动端 API 偶发返回空图片列表（接口 500 / 该本子受限等），
-                    # 此时一张图都不会下载。改用网页端客户端再下一次。
+                    # 此时一张图都不会下载。先检查登录态是否过期，必要时重登后重试。
                     logger.warning(
                         f"本子 {album_id} 移动端接口未返回图片列表，"
-                        "改用网页端客户端重试"
+                        "检查登录态后改用网页端客户端重试"
                     )
+                    if (
+                        self.jm_username
+                        and self.jm_password
+                        and time.time() - getattr(self, "_jm_login_ts", 0.0) > 1800
+                    ):
+                        try:
+                            ok, msg = await self._jm_login()
+                            logger.info(
+                                f"本子 {album_id} 登录态超过 30 分钟，"
+                                f"重新登录（{msg}）后重试"
+                            )
+                            if ok:
+                                result = await asyncio.to_thread(_download_raw)
+                                image_paths = list(
+                                    result.manifest.image_filepath_list
+                                )
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(f"本子 {album_id} 重新登录失败: {e}")
+                if not image_paths:
                     try:
                         result = await asyncio.to_thread(
                             self._download_album_via_html, album_id
                         )
                         image_paths = list(result.manifest.image_filepath_list)
+                    except MissingAlbumPhotoException as e:
+                        html_missing = True
+                        logger.warning(
+                            f"本子 {album_id} 网页端判定不存在或不可见: {e}"
+                        )
                     except Exception as e:  # noqa: BLE001 - 回退失败按原错误处理
                         logger.warning(f"本子 {album_id} 网页端下载失败: {e}")
             finally:
                 self.jm_option.plugins.src_dict["after_album"] = original_after_album
 
             if not image_paths:
+                if html_missing:
+                    raise FileNotFoundError(
+                        f"该本子当前无法访问（可能已下架或仅购买者可见）: {album_id}"
+                    )
                 raise FileNotFoundError(
                     f"未获取到任何图片（接口返回空图片列表，请稍后重试）: {album_id}"
                 )
