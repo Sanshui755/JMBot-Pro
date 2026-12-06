@@ -51,6 +51,16 @@ def _patch_jmcomic_bom() -> None:
     PyPI 最新版（2.7.7）尚未修复，故在插件内热补丁，sync/async 两端口都打。
     """
     try:
+        _ver = tuple(int(x) for x in str(jmcomic.__version__).split(".")[:3])
+    except Exception:  # noqa: BLE001
+        _ver = (0, 0, 0)
+    if _ver >= (2, 7, 11):
+        logger.info(
+            f"JMBot 跳过 JM 响应 BOM 补丁（jmcomic {jmcomic.__version__} 已兼容）"
+        )
+        return
+
+    try:
         from jmcomic.jm_client_impl import JmApiClient
         from jmcomic.jm_async_client import AsyncJmApiClient
     except Exception as e:  # noqa: BLE001 - 未来 jmcomic 结构变化时跳过补丁
@@ -619,7 +629,7 @@ def _webui_tasks_snapshot() -> dict:
         }
 
 
-@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.6", "")
+@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.7", "")
 class JMBot(Star):
     """JMBot 插件"""
 
@@ -653,6 +663,8 @@ class JMBot(Star):
         self.jm_password: str = ""
         self.jm_user_id: str = ""  # 移动端 API 签到所需的用户 uid（登录响应中获取）
         self._jm_login_ts: float = 0.0  # 上次登录成功的本地时间戳，用于判断登录态是否过期
+        self._jm_html_logged_in: bool = False  # 网页端是否已登录（部分本子仅登录可见）
+        self._html_domains: list[str] = []  # 网页端可用镜像域名缓存
         self.jm_logged_in: bool = False
         self.jm_cred_source: str = "无"  # 无 / 本地保存 / WebUI 配置
         self._background_tasks: set = set()
@@ -728,7 +740,7 @@ class JMBot(Star):
         else:
             logger.warning("JMBot 下载产物自动清理已关闭（配置页可重新开启），文件将长期保留")
 
-        logger.info("JMBot v2.5.6 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
+        logger.info("JMBot v2.5.7 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
         logger.info(f"JMBot 插件超管: {self.super_user or '(未配置)'}")
         logger.info(f"JMBot 下载目录: {self.download_root}")
 
@@ -914,6 +926,9 @@ class JMBot(Star):
         res_data = getattr(login_resp, "res_data", None)
         self.jm_user_id = str((res_data or {}).get("uid", "") or "")
         self._jm_login_ts = time.time()
+        # 网页端单独登录：部分本子只对网页登录用户可见，
+        # 只做 API 登录时网页端会看到“请先登录”页，被误判为本子不存在
+        self._ensure_html_login()
 
     async def _jm_login(self) -> tuple[bool, str]:
         """执行 JM 登录，返回 (是否成功, 提示消息)。"""
@@ -2327,16 +2342,92 @@ class JMBot(Star):
                 )
             return image_paths
 
-    def _download_album_via_html(self, album_id: str):
-        """用网页端客户端下载专辑（移动端 API 返回空图片列表时的回退）。"""
+    def _ensure_html_login(self) -> None:
+        """确保网页端也已登录（仅登录可见的本子必须靠它）。
 
+        移动端 API 的登录 cookie 与网页端不通用：只调 API 登录时，
+        网页端请求会拿到“请先登录”页面，反过来被误判为“本子不存在”。
+        """
+        if self._jm_html_logged_in:
+            return
+        if not (self.jm_username and self.jm_password):
+            return
+        try:
+            client = self.jm_option.new_jm_client(impl="html")
+            login = getattr(client, "login", None)
+            if login is None:
+                return
+            login(self.jm_username, self.jm_password)
+            self.jm_option.update_cookies(dict(client["cookies"]))
+            self._jm_html_logged_in = True
+            logger.info("JM 网页端登录成功（用于仅登录可见本子的网页端下载）")
+        except Exception as e:  # noqa: BLE001 - 网页登录失败不阻断主流程
+            logger.warning(f"JM 网页端登录失败（仅影响仅登录可见本子）: {e}")
+
+    def _html_domain_candidates(self) -> list[str]:
+        """获取网页端可用镜像域名（缓存），用于多镜像回退。"""
+        if self._html_domains:
+            return self._html_domains
+        try:
+            from jmcomic.jm_config import JmModuleConfig
+
+            domains = [
+                str(d).strip()
+                for d in (JmModuleConfig.get_html_domain_all() or [])
+                if str(d).strip()
+            ]
+            self._html_domains = domains
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"获取网页端域名列表失败，使用默认域名: {e}")
+        return self._html_domains
+
+    def _download_album_via_html_domain(self, album_id: str, domain: str | None):
         class _HtmlClientDownloader(jmcomic.JmDownloader):
             def create_client(self):
+                if domain:
+                    try:
+                        return self.option.new_jm_client(
+                            impl="html", domain_list=[domain]
+                        )
+                    except TypeError:
+                        # 旧版 jmcomic 不支持 domain_list 参数
+                        return self.option.new_jm_client(impl="html")
                 return self.option.new_jm_client(impl="html")
 
         return jmcomic.download_album(
             album_id, self.jm_option, downloader=_HtmlClientDownloader
         )
+
+    def _download_album_via_html(self, album_id: str):
+        """用网页端客户端下载专辑；依次尝试多个镜像域名。
+
+        网页端必须先登录，否则仅登录可见的本子会拿到“请先登录”页；
+        不同镜像收录情况可能不同，逐个域名重试可覆盖部分下架/分流情况。
+        """
+        self._ensure_html_login()
+        candidates: list[str | None] = list(self._html_domain_candidates())
+        if not candidates:
+            candidates = [None]
+        last_exc: Exception | None = None
+        for domain in candidates:
+            try:
+                result = self._download_album_via_html_domain(album_id, domain)
+                if list(result.manifest.image_filepath_list):
+                    return result
+                last_exc = FileNotFoundError(
+                    f"网页端镜像 {domain or '默认'} 未返回图片: {album_id}"
+                )
+                logger.warning(
+                    f"本子 {album_id} 网页端镜像 {domain or '默认'} 未返回图片，尝试下一个"
+                )
+            except Exception as e:  # noqa: BLE001 - 逐镜像重试
+                last_exc = e
+                logger.warning(
+                    f"本子 {album_id} 网页端镜像 {domain or '默认'} 下载失败: {e}"
+                )
+        if last_exc is not None:
+            raise last_exc
+        raise FileNotFoundError(f"网页端未返回任何图片: {album_id}")
 
     async def _fetch_pdf_tracked(
         self,

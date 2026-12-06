@@ -1,4 +1,4 @@
-jmcomic
+jmcomic>=2.7.13
 img2pdf
 PyPDF2
 pyyaml
