@@ -129,6 +129,55 @@ def _patch_jmcomic_bom() -> None:
 
 _patch_jmcomic_bom()
 
+
+def _patch_search_total() -> None:
+    """修复 jmcomic 搜索总数解析在 JM 简体页面下失配的问题。
+
+    JM 搜索结果徽标现在写简体「搜索结果」（并混排英文 of），而
+    jmcomic 的总数正则只认繁体「搜索結果/搜尋結果/A漫」，失配后
+    total 按默认值取 0：插件展示「共 0 个」且翻页会话误判为
+    无更多结果。此处包一层解析：total==0 但有条目时，用简繁兼容
+    正则从原文补提真实总数；仍取不到则回退为当前条目数（html
+    搜索单页即返回全部结果时该值就是真实总数）。
+    """
+    try:
+        from jmcomic.jm_toolkit import JmPageTool
+    except Exception as e:  # noqa: BLE001 - jmcomic 结构变化时跳过补丁
+        logger.warning(f"JMBot 搜索总数补丁加载跳过（jmcomic 结构不兼容）: {e}")
+        return
+    if getattr(JmPageTool.parse_html_to_search_page, "_jmbot_total_patched", False):
+        return
+
+    _orig = JmPageTool.parse_html_to_search_page.__func__
+    _badge_re = re.compile(
+        r'class="text-white">(\d+)\+?</span>\s*搜索[结果結果]'
+    )
+
+    def _patched(cls, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        page = _orig(cls, *args, **kwargs)
+        try:
+            html = args[0] if args else kwargs.get("html", "")
+            if (
+                isinstance(html, str)
+                and not getattr(page, "total", 0)
+                and getattr(page, "content", None)
+            ):
+                m = _badge_re.search(html)
+                if m:
+                    page.total = int(m.group(1))
+                else:
+                    page.total = len(page.content)
+        except Exception:  # noqa: BLE001 - 修复失败不影响原解析结果
+            pass
+        return page
+
+    _patched._jmbot_total_patched = True
+    JmPageTool.parse_html_to_search_page = classmethod(_patched)
+    logger.info("JMBot 已加载搜索总数简繁兼容补丁")
+
+
+_patch_search_total()
+
 from .set_password import set_password_pdf
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -629,7 +678,7 @@ def _webui_tasks_snapshot() -> dict:
         }
 
 
-@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.7", "")
+@register("astrbot_plugin_jmbot", "Sanshui755", "禁漫下载插件，批量下载/搜索翻页/双模型超分辨率/每日签到/自动清理可配", "2.5.8", "")
 class JMBot(Star):
     """JMBot 插件"""
 
@@ -740,7 +789,7 @@ class JMBot(Star):
         else:
             logger.warning("JMBot 下载产物自动清理已关闭（配置页可重新开启），文件将长期保留")
 
-        logger.info("JMBot v2.5.7 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
+        logger.info("JMBot v2.5.8 已加载（指令消息已隔离：屏蔽默认 LLM 与陪伴/记忆插件）")
         logger.info(f"JMBot 插件超管: {self.super_user or '(未配置)'}")
         logger.info(f"JMBot 下载目录: {self.download_root}")
 
